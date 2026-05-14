@@ -6,6 +6,7 @@ Apple Silicon Mac で、`TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit` を DFlash
 
 - DFlash backend をオンデマンド起動し、未使用 30 分で停止する OpenAI 互換 gateway
 - project-local cache 上の DFlash 対応 model を `/v1/models` に出し、request の `model` に応じて backend を切り替える gateway
+- Codex の `/v1/responses` tools と OpenCode の `/v1/chat/completions` tools を DFlash backend 向けに変換する tool shim
 - 現行の TheCluster + `z-lab/Qwen3.6-35B-A3B-DFlash` 標準設定
 - download と memory load lifecycle を分離した `.models` 前提の運用設定
 - 画像入力時だけ `mlx-community/Qwen3.6-35B-A3B-nvfp4` を起動し、VLM 要約を text agent へ渡す preprocessing route
@@ -144,6 +145,12 @@ Youssofal/Qwen3.6-35B-A3B-Abliterated-Heretic-MLX-4bit
 ```
 
 Jan や OpenAI 互換クライアントで model を切り替えると、gateway は request body の `model` を読み、現在の backend が別 model なら停止してから指定 model で起動し直します。DFlash backend 自体は 1 process 1 target/draft なので、この切替は gateway 側で管理します。
+
+Coding agent tools も gateway 側で変換します。
+
+- Codex: `/v1/responses` の `tools` を圧縮 system prompt に変換し、backend 出力を Responses API の `function_call` / `custom_tool_call` item に戻します。
+- OpenCode: `/v1/chat/completions` の `tools` を同様に変換し、backend 出力を Chat Completions の `message.tool_calls` または streaming `chat.completion.chunk` に戻します。
+- OpenCode `1.2.20` では `69` tools を含む request で `bash` tool の `pwd` 実行と最終 `OK` 応答まで確認済みです。
 
 ```text
 client

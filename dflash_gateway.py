@@ -2245,6 +2245,14 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
     def _proxy(self, request_id: str, body: bytes | None) -> int:
         route = urlsplit(self.path).path
         request_content_type = self.headers.get("Content-Type", "")
+        chat_tool_status = self._chat_tool_proxy_if_needed(
+            request_id=request_id,
+            route=route,
+            content_type=request_content_type,
+            body=body,
+        )
+        if chat_tool_status is not None:
+            return chat_tool_status
         body = self._normalize_chat_request(
             request_id=request_id,
             route=route,
@@ -2372,6 +2380,276 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             rewritten_bytes=len(rewritten),
         )
         return rewritten
+
+    def _chat_tool_proxy_if_needed(
+        self,
+        request_id: str,
+        route: str,
+        content_type: str,
+        body: bytes | None,
+    ) -> int | None:
+        if route != "/v1/chat/completions" or body is None or "application/json" not in content_type.lower():
+            return None
+        payload = self._read_json_object(body)
+        tools = self._chat_tools_from_payload(payload)
+        tool_choice = payload.get("tool_choice")
+        tools_enabled = bool(tools) and not self._tool_choice_disables_tools(tool_choice)
+        if tools:
+            self.logger.write(
+                "INFO",
+                "chat_tools_received",
+                request_id=request_id,
+                tools_count=len(tools),
+                tools_enabled=tools_enabled,
+                tool_names=[self._tool_name(tool) for tool in tools],
+            )
+        if not tools_enabled:
+            return None
+        return self._chat_tool_aware_proxy(request_id, payload, tools, tool_choice, original_bytes=len(body))
+
+    def _chat_tools_from_payload(self, payload: dict[str, object]) -> list[dict[str, object]]:
+        return self._responses_tools_from_payload(payload)
+
+    def _chat_payload_to_backend_with_tools(
+        self,
+        payload: dict[str, object],
+        tools: list[dict[str, object]],
+        tool_choice: object,
+    ) -> dict[str, object]:
+        backend_payload = copy.deepcopy(payload)
+        for key in ("tools", "tool_choice", "parallel_tool_calls", "stream_options"):
+            backend_payload.pop(key, None)
+        backend_payload["stream"] = False
+
+        messages = backend_payload.get("messages")
+        rewritten_messages: list[dict[str, str]] = [
+            {"role": "system", "content": self._responses_tool_prompt(tools, tool_choice)}
+        ]
+        if isinstance(messages, list):
+            for message in messages:
+                rewritten_messages.extend(self._chat_message_to_backend_messages(message))
+        backend_payload["messages"] = rewritten_messages
+
+        if "max_tokens" not in backend_payload and "max_completion_tokens" not in backend_payload:
+            backend_payload["max_tokens"] = self.config.default_chat_max_tokens
+        if self.config.force_disable_thinking:
+            chat_template_kwargs = backend_payload.get("chat_template_kwargs")
+            if chat_template_kwargs is None:
+                backend_payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif isinstance(chat_template_kwargs, dict) and "enable_thinking" not in chat_template_kwargs:
+                chat_template_kwargs["enable_thinking"] = False
+        self._cap_tool_max_tokens(backend_payload)
+        return backend_payload
+
+    def _chat_message_to_backend_messages(self, message: object) -> list[dict[str, str]]:
+        if not isinstance(message, dict):
+            return []
+        role = message.get("role")
+        content = self._responses_content_to_text(message.get("content", ""))
+
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            name = message.get("name")
+            label_parts = []
+            if isinstance(name, str) and name:
+                label_parts.append(f"name={name}")
+            if isinstance(call_id, str) and call_id:
+                label_parts.append(f"call_id={call_id}")
+            label = " ".join(label_parts) or "tool"
+            return [{"role": "user", "content": f"Tool result ({label}):\n{content}"}]
+
+        raw_tool_calls = message.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            calls = [call for call in raw_tool_calls if isinstance(call, dict)]
+            calls_text = json.dumps({"tool_calls": calls}, ensure_ascii=False, separators=(",", ":"))
+            if content:
+                content = f"{content}\n\nTool calls previously requested:\n{calls_text}"
+            else:
+                content = f"Tool calls previously requested:\n{calls_text}"
+
+        if role not in {"system", "user", "assistant"}:
+            role = "user"
+        return [{"role": str(role), "content": content}]
+
+    def _chat_tool_aware_proxy(
+        self,
+        request_id: str,
+        payload: dict[str, object],
+        tools: list[dict[str, object]],
+        tool_choice: object,
+        original_bytes: int,
+    ) -> int:
+        stream_requested = bool(payload.get("stream", False))
+        backend_payload = self._chat_payload_to_backend_with_tools(payload, tools, tool_choice)
+        body = json.dumps(backend_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.logger.write(
+            "SUCCESS",
+            "chat_tool_request_rewritten",
+            request_id=request_id,
+            model=backend_payload.get("model"),
+            stream_requested=stream_requested,
+            backend_stream=backend_payload.get("stream"),
+            tools_count=len(tools),
+            original_bytes=original_bytes,
+            rewritten_bytes=len(body),
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+            "X-Request-ID": request_id,
+        }
+        conn = http.client.HTTPConnection(
+            self.config.backend_host,
+            self.config.backend_port,
+            timeout=self.config.request_timeout_s,
+        )
+        try:
+            conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
+            response = conn.getresponse()
+            raw_body = response.read()
+            if not 200 <= response.status < 300:
+                self._send_json(
+                    response.status,
+                    {"error": "Backend tool-aware chat completion failed", "backend_status": response.status, "body": raw_body.decode("utf-8", "replace")},
+                    request_id=request_id,
+                )
+                return response.status
+            chat_response = json.loads(raw_body)
+            if not isinstance(chat_response, dict):
+                raise GatewayError(502, "Backend chat completion returned invalid JSON")
+            text = self._chat_completion_text(chat_response)
+            output_items, output_text, output_source = self._response_output_items_from_chat(chat_response, text, tools)
+            chat_payload = self._make_chat_completion_payload(
+                model=str(backend_payload.get("model", "")),
+                text=output_text,
+                chat_response=chat_response,
+                output_items=output_items,
+            )
+            if stream_requested:
+                self._send_chat_completion_payload_as_sse(chat_payload, request_id)
+            else:
+                self._send_json(200, chat_payload, request_id=request_id)
+            self.logger.write(
+                "SUCCESS",
+                "chat_tool_output_mapped",
+                request_id=request_id,
+                output_source=output_source,
+                output_items=len(output_items) if output_items else 1,
+                stream=stream_requested,
+            )
+            return 200
+        except (OSError, http.client.HTTPException, socket.timeout) as exc:
+            self.logger.write("ERROR", "chat_tool_proxy_failed", request_id=request_id, error=repr(exc))
+            raise GatewayError(502, "Backend chat tool shim request failed") from exc
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _make_chat_completion_payload(
+        self,
+        model: str,
+        text: str,
+        chat_response: dict[str, object] | None = None,
+        output_items: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        usage = (chat_response or {}).get("usage", {}) if chat_response else {}
+        if not isinstance(usage, dict):
+            usage = {}
+        message: dict[str, object] = {"role": "assistant", "content": text}
+        finish_reason = "stop"
+        tool_calls = self._chat_tool_calls_from_output_items(output_items or [])
+        if tool_calls:
+            message = {"role": "assistant", "content": None, "tool_calls": tool_calls}
+            finish_reason = "tool_calls"
+        return {
+            "id": f"chatcmpl_{uuid.uuid4().hex}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": usage,
+        }
+
+    def _chat_tool_calls_from_output_items(self, output_items: list[dict[str, object]]) -> list[dict[str, object]]:
+        tool_calls: list[dict[str, object]] = []
+        for index, item in enumerate(output_items):
+            item_type = item.get("type")
+            if item_type == "function_call":
+                arguments = item.get("arguments", "{}")
+            elif item_type == "custom_tool_call":
+                arguments = self._tool_arguments_to_json_string({"input": item.get("input", "")})
+            else:
+                continue
+            if not isinstance(arguments, str):
+                arguments = self._tool_arguments_to_json_string(arguments)
+            call_id = item.get("call_id")
+            if not isinstance(call_id, str) or not call_id:
+                call_id = f"call_{uuid.uuid4().hex[:24]}"
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            tool_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                    "index": index,
+                }
+            )
+        return tool_calls
+
+    def _send_chat_completion_payload_as_sse(self, payload: dict[str, object], request_id: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Request-ID", request_id)
+        self.end_headers()
+
+        completion_id = str(payload.get("id", f"chatcmpl_{uuid.uuid4().hex}"))
+        created = payload.get("created")
+        if not isinstance(created, int):
+            created = int(time.time())
+        model = str(payload.get("model", ""))
+
+        def chunk(delta: dict[str, object], finish_reason: str | None = None) -> dict[str, object]:
+            return {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            }
+
+        self._write_data_sse(chunk({"role": "assistant"}))
+        choices = payload.get("choices")
+        first_choice = choices[0] if isinstance(choices, list) and choices else {}
+        message = first_choice.get("message") if isinstance(first_choice, dict) else {}
+        finish_reason = "stop"
+        if isinstance(message, dict):
+            raw_tool_calls = message.get("tool_calls")
+            if isinstance(raw_tool_calls, list) and raw_tool_calls:
+                for index, raw_call in enumerate(raw_tool_calls):
+                    if not isinstance(raw_call, dict):
+                        continue
+                    call = dict(raw_call)
+                    call["index"] = index
+                    self._write_data_sse(chunk({"tool_calls": [call]}))
+                finish_reason = "tool_calls"
+            else:
+                content = message.get("content")
+                if isinstance(content, str) and content:
+                    self._write_data_sse(chunk({"content": content}))
+        self._write_data_sse(chunk({}, finish_reason=finish_reason))
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+        self.close_connection = True
+
+    def _write_data_sse(self, data: dict[str, object]) -> None:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.wfile.write(b"data: " + encoded + b"\n\n")
+        self.wfile.flush()
 
     def _send_proxy_headers(self, response: http.client.HTTPResponse, content_length: int | None = None) -> None:
         self.send_response(response.status, response.reason)

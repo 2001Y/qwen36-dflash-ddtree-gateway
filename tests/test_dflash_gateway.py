@@ -278,6 +278,74 @@ class DFlashGatewayModelDiscoveryTests(unittest.TestCase):
         self.assertEqual(output_items[0]["name"], "exec_command")
         self.assertEqual(json.loads(output_items[0]["arguments"]), {"cmd": "ls"})
 
+    def test_chat_tools_are_rewritten_for_backend(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        config = SimpleNamespace(
+            default_chat_max_tokens=4096,
+            force_disable_thinking=True,
+        )
+        handler.server = SimpleNamespace(config=config, logger=SimpleNamespace(write=lambda *args, **kwargs: None))
+        tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+
+        payload = handler._chat_payload_to_backend_with_tools(
+            {
+                "model": "TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit",
+                "stream": True,
+                "tools": tools,
+                "tool_choice": "auto",
+                "messages": [
+                    {"role": "user", "content": "pwdして"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_123",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": "{\"cmd\":\"pwd\"}"},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_123", "name": "bash", "content": "/tmp/project"},
+                ],
+            },
+            tools,
+            "auto",
+        )
+
+        self.assertNotIn("tools", payload)
+        self.assertNotIn("tool_choice", payload)
+        self.assertFalse(payload["stream"])
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertIn("available_tools=", payload["messages"][0]["content"])
+        self.assertIn("Tool calls previously requested", payload["messages"][2]["content"])
+        self.assertEqual(payload["messages"][3]["role"], "user")
+        self.assertIn("Tool result", payload["messages"][3]["content"])
+
+    def test_function_call_output_becomes_chat_completion_tool_call(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        payload = handler._make_chat_completion_payload(
+            model="TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit",
+            text="",
+            output_items=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "bash",
+                    "arguments": "{\"cmd\":\"pwd\"}",
+                }
+            ],
+        )
+
+        choice = payload["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertIsNone(choice["message"]["content"])
+        tool_call = choice["message"]["tool_calls"][0]
+        self.assertEqual(tool_call["id"], "call_123")
+        self.assertEqual(tool_call["function"]["name"], "bash")
+        self.assertEqual(tool_call["function"]["arguments"], "{\"cmd\":\"pwd\"}")
+
     def test_function_call_output_is_reintroduced_as_user_context(self) -> None:
         handler = object.__new__(dflash_gateway.GatewayHandler)
 
