@@ -180,6 +180,16 @@ model = "TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit"
 model_provider = "dflash-qwen"
 ```
 
+Codex / Responses API の tool call は gateway が shim します。`tools` は Qwen 用の短い catalog prompt に圧縮され、backend が返す JSON 風 tool call は Responses API の `function_call` item に戻されます。大きな Codex tool schema で backend が落ちないよう、標準では次の cap を使います。
+
+```env
+DFLASH_GATEWAY_TOOL_PROMPT_CHARS=12000
+DFLASH_GATEWAY_TOOL_DESCRIPTION_CHARS=180
+DFLASH_GATEWAY_TOOL_MAX_TOKENS=1024
+```
+
+この shim は local/offline tool workflow を動かすための互換層です。Codex の full tool context は 300KB を超えることがあり、クラウド Codex と同じ速度や安定性は期待しないでください。
+
 OpenCode の provider 例:
 
 ```jsonc

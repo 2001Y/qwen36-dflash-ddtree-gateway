@@ -136,6 +136,159 @@ class DFlashGatewayModelDiscoveryTests(unittest.TestCase):
         self.assertEqual(payload["output"][0]["content"][0]["type"], "output_text")
         self.assertEqual(payload["usage"]["total_tokens"], 4)
 
+    def test_responses_tools_are_added_to_chat_context(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        config = SimpleNamespace(
+            default_model=dflash_gateway.ModelSpec(
+                id="TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit",
+                draft="z-lab/Qwen3.6-35B-A3B-DFlash",
+            ),
+            default_chat_max_tokens=4096,
+        )
+        handler.server = SimpleNamespace(config=config, logger=SimpleNamespace(write=lambda *args, **kwargs: None))
+        tools = [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run a command",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+            }
+        ]
+
+        payload = handler._responses_payload_to_chat(
+            {"input": "pwdを実行して", "tools": tools},
+            tools=tools,
+            tool_choice="auto",
+        )
+
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertIn("available_tools=", payload["messages"][0]["content"])
+        self.assertIn("exec_command", payload["messages"][0]["content"])
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "pwdを実行して"})
+
+    def test_tool_requests_cap_backend_max_tokens(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        config = SimpleNamespace(
+            default_model=dflash_gateway.ModelSpec(
+                id="TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit",
+                draft="z-lab/Qwen3.6-35B-A3B-DFlash",
+            ),
+            default_chat_max_tokens=4096,
+        )
+        handler.server = SimpleNamespace(config=config, logger=SimpleNamespace(write=lambda *args, **kwargs: None))
+        tools = [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]
+
+        with patch.dict(os.environ, {"DFLASH_GATEWAY_TOOL_MAX_TOKENS": "256"}, clear=False):
+            payload = handler._responses_payload_to_chat(
+                {"input": "pwd", "tools": tools, "max_output_tokens": 4096},
+                tools=tools,
+                tool_choice="auto",
+            )
+
+        self.assertEqual(payload["max_tokens"], 256)
+
+    def test_large_tool_schemas_are_compacted_for_prompt(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        tools = [
+            {
+                "type": "function",
+                "name": f"tool_{index}",
+                "description": "x" * 2000,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string", "description": "y" * 2000},
+                        "mode": {"type": "string", "enum": ["read", "write"]},
+                    },
+                    "required": ["cmd"],
+                },
+            }
+            for index in range(40)
+        ]
+
+        with patch.dict(os.environ, {"DFLASH_GATEWAY_TOOL_PROMPT_CHARS": "4000"}, clear=False):
+            prompt = handler._responses_tool_prompt(tools, "auto")
+
+        self.assertLessEqual(len(prompt), 4600)
+        self.assertIn("tool_0", prompt)
+        self.assertNotIn("y" * 200, prompt)
+
+    def test_text_tool_json_becomes_responses_function_call(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        tools = [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+            }
+        ]
+        chat_response = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"tool_calls":[{"name":"exec_command","arguments":{"cmd":"pwd"}}]}'
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+        }
+
+        output_items, output_text, source = handler._response_output_items_from_chat(
+            chat_response,
+            handler._chat_completion_text(chat_response),
+            tools,
+        )
+        payload = handler._make_responses_payload(
+            model="TheCluster/Qwen3.6-35B-A3B-Heretic-MLX-4bit",
+            text=output_text,
+            chat_response=chat_response,
+            output_items=output_items,
+        )
+
+        self.assertEqual(source, "text_tool_json")
+        self.assertEqual(payload["output_text"], "")
+        self.assertEqual(payload["output"][0]["type"], "function_call")
+        self.assertEqual(payload["output"][0]["name"], "exec_command")
+        self.assertEqual(json.loads(payload["output"][0]["arguments"]), {"cmd": "pwd"})
+
+    def test_chat_completion_tool_calls_become_responses_function_call(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+        tools = [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]
+        chat_response = {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": "call_from_backend",
+                                "function": {"name": "exec_command", "arguments": '{"cmd":"ls"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+
+        output_items, output_text, source = handler._response_output_items_from_chat(chat_response, "", tools)
+
+        self.assertEqual(source, "chat_tool_calls")
+        self.assertEqual(output_text, "")
+        self.assertEqual(output_items[0]["type"], "function_call")
+        self.assertEqual(output_items[0]["name"], "exec_command")
+        self.assertEqual(json.loads(output_items[0]["arguments"]), {"cmd": "ls"})
+
+    def test_function_call_output_is_reintroduced_as_user_context(self) -> None:
+        handler = object.__new__(dflash_gateway.GatewayHandler)
+
+        message = handler._responses_item_to_chat_message(
+            {"type": "function_call_output", "call_id": "call_123", "output": "total 8"}
+        )
+
+        self.assertEqual(message["role"], "user")
+        self.assertIn("call_123", message["content"])
+        self.assertIn("total 8", message["content"])
+
     def test_responses_image_input_is_rewritten_with_vlm_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             handler = object.__new__(dflash_gateway.GatewayHandler)

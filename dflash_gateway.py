@@ -10,6 +10,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -1282,10 +1283,29 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def _responses_proxy(self, request_id: str, body: bytes | None) -> int:
         payload = self._read_json_object(body)
-        chat_payload = self._responses_payload_to_chat(payload)
-        if chat_payload.get("stream") is True:
+        tools = self._responses_tools_from_payload(payload)
+        tool_choice = payload.get("tool_choice")
+        tools_enabled = bool(tools) and not self._tool_choice_disables_tools(tool_choice)
+        if tools:
+            self.logger.write(
+                "INFO",
+                "responses_tools_received",
+                request_id=request_id,
+                tools_count=len(tools),
+                tools_enabled=tools_enabled,
+                tool_names=[self._tool_name(tool) for tool in tools],
+            )
+        chat_payload = self._responses_payload_to_chat(payload, tools=tools if tools_enabled else [], tool_choice=tool_choice)
+        stream_requested = bool(payload.get("stream", False))
+        if tools_enabled:
+            # Tool calls have to be parsed from the full backend response before
+            # they can be emitted as Responses API output items.
+            chat_payload["stream"] = False
+        if stream_requested:
+            if tools_enabled:
+                return self._responses_tool_aware_stream_proxy(request_id, chat_payload, tools)
             return self._responses_stream_proxy(request_id, chat_payload)
-        return self._responses_json_proxy(request_id, chat_payload)
+        return self._responses_json_proxy(request_id, chat_payload, tools if tools_enabled else [])
 
     def _read_json_object(self, body: bytes | None) -> dict[str, object]:
         if body is None or body == b"":
@@ -1298,7 +1318,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             raise GatewayError(400, "JSON request body must be an object")
         return value
 
-    def _responses_payload_to_chat(self, payload: dict[str, object]) -> dict[str, object]:
+    def _responses_payload_to_chat(
+        self,
+        payload: dict[str, object],
+        tools: list[dict[str, object]] | None = None,
+        tool_choice: object = None,
+    ) -> dict[str, object]:
         model = payload.get("model")
         if not isinstance(model, str) or not model:
             default_model = self.config.default_model
@@ -1310,6 +1335,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         instructions = payload.get("instructions")
         if isinstance(instructions, str) and instructions:
             messages.append({"role": "system", "content": instructions})
+        if tools:
+            messages.append({"role": "system", "content": self._responses_tool_prompt(tools, tool_choice)})
 
         if isinstance(payload.get("messages"), list):
             for item in payload["messages"]:  # type: ignore[index]
@@ -1347,10 +1374,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         for key in ("temperature", "top_p", "stop", "presence_penalty", "frequency_penalty"):
             if key in payload:
                 chat_payload[key] = payload[key]
-        tools = payload.get("tools")
         if tools:
-            tools_count = len(tools) if isinstance(tools, list) else 1
-            self.logger.write("WARNING", "responses_tools_ignored", tools_count=tools_count)
+            self._cap_tool_max_tokens(chat_payload)
         return chat_payload
 
     def _responses_item_to_chat_message(self, item: object) -> dict[str, str] | None:
@@ -1367,8 +1392,32 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
         item_type = item.get("type")
         if item_type == "function_call_output":
-            role = "tool"
-            content = item.get("output", "")
+            call_id = item.get("call_id")
+            output = self._responses_content_to_text(item.get("output", ""))
+            text = f"Tool result for call_id={call_id}:\n{output}" if call_id else f"Tool result:\n{output}"
+            return {"role": "user", "content": text}
+        if item_type == "custom_tool_call_output":
+            call_id = item.get("call_id")
+            output = self._responses_content_to_text(item.get("output", ""))
+            text = f"Custom tool result for call_id={call_id}:\n{output}" if call_id else f"Custom tool result:\n{output}"
+            return {"role": "user", "content": text}
+        if item_type == "function_call":
+            name = item.get("name", "")
+            arguments = item.get("arguments", "")
+            return {"role": "assistant", "content": f"Tool call requested: {name}\nArguments: {arguments}"}
+        if item_type == "custom_tool_call":
+            name = item.get("name", "")
+            tool_input = item.get("input", "")
+            return {"role": "assistant", "content": f"Custom tool call requested: {name}\nInput: {tool_input}"}
+        if item_type in {"mcp_call", "shell_call", "code_interpreter_call"}:
+            name = item.get("name", item_type)
+            output = item.get("output", item.get("error", ""))
+            text = self._responses_content_to_text(output)
+            return {"role": "user", "content": f"Tool result for {name}:\n{text}"}
+        if role == "tool":
+            content = item.get("content", item.get("text", item.get("output", "")))
+            text = self._responses_content_to_text(content)
+            return {"role": "user", "content": f"Tool result:\n{text}"}
         else:
             content = item.get("content", item.get("text", item.get("output", "")))
         text = self._responses_content_to_text(content)
@@ -1392,7 +1441,376 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             return ""
         return str(content)
 
-    def _responses_json_proxy(self, request_id: str, chat_payload: dict[str, object]) -> int:
+    def _responses_tools_from_payload(self, payload: dict[str, object]) -> list[dict[str, object]]:
+        raw_tools = payload.get("tools")
+        if not isinstance(raw_tools, list):
+            return []
+        tools: list[dict[str, object]] = []
+        for raw_tool in raw_tools:
+            if not isinstance(raw_tool, dict):
+                continue
+            if self._tool_name(raw_tool):
+                tools.append(raw_tool)
+        return tools
+
+    def _tool_choice_disables_tools(self, tool_choice: object) -> bool:
+        return isinstance(tool_choice, str) and tool_choice == "none"
+
+    def _cap_tool_max_tokens(self, chat_payload: dict[str, object]) -> None:
+        cap = read_int("DFLASH_GATEWAY_TOOL_MAX_TOKENS", 1024)
+        if cap <= 0:
+            return
+        value = chat_payload.get("max_tokens")
+        if isinstance(value, bool):
+            return
+        if isinstance(value, (int, float)) and value > cap:
+            chat_payload["max_tokens"] = cap
+
+    def _tool_name(self, tool: dict[str, object]) -> str | None:
+        name = tool.get("name")
+        if isinstance(name, str) and name:
+            return name
+        function = tool.get("function")
+        if isinstance(function, dict):
+            function_name = function.get("name")
+            if isinstance(function_name, str) and function_name:
+                return function_name
+        return None
+
+    def _tool_kind(self, tool: dict[str, object]) -> str:
+        raw_type = tool.get("type")
+        if isinstance(raw_type, str) and raw_type in {"custom", "custom_tool", "custom_tool_call"}:
+            return "custom"
+        return "function"
+
+    def _responses_tool_prompt(self, tools: list[dict[str, object]], tool_choice: object) -> str:
+        compact_tools = [self._compact_tool_for_prompt(tool) for tool in tools]
+        choice_text = "auto"
+        if isinstance(tool_choice, str):
+            choice_text = tool_choice
+        elif isinstance(tool_choice, dict):
+            choice_text = json.dumps(tool_choice, ensure_ascii=False, separators=(",", ":"))
+        tools_json = self._tools_json_for_prompt(compact_tools)
+        example = self._tool_call_example_for_prompt(compact_tools)
+        return (
+            "You can request tools. When a tool is needed, output exactly one JSON object and no markdown.\n"
+            'Use this format: {"tool_calls":[{"name":"tool_name","arguments":{}}]}\n'
+            "Never output shell commands, file paths, <tool_code>, <tool_call>, or prose when a tool should run.\n"
+            "If the user asks to inspect files, list directories, run a command, check local state, or verify something on this machine, request a tool first.\n"
+            "If no tool is needed, answer normally in plain text.\n"
+            "After receiving a tool result in the conversation, continue with the final answer or request another tool.\n"
+            f"{example}\n"
+            f"tool_choice={choice_text}\n"
+            f"available_tools={tools_json}"
+        )
+
+    def _tool_call_example_for_prompt(self, compact_tools: list[dict[str, object]]) -> str:
+        for tool in compact_tools:
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            lowered = name.lower()
+            if not any(marker in lowered for marker in ("exec", "shell", "bash", "command", "terminal")):
+                continue
+            argument_name = "cmd"
+            parameters = tool.get("parameters")
+            if isinstance(parameters, dict):
+                properties = parameters.get("properties")
+                if isinstance(properties, dict):
+                    for candidate in ("cmd", "command", "script", "input"):
+                        if candidate in properties:
+                            argument_name = candidate
+                            break
+            return f'Example for running pwd: {{"tool_calls":[{{"name":"{name}","arguments":{{"{argument_name}":"pwd"}}}}]}}'
+        return 'Example: {"tool_calls":[{"name":"tool_name","arguments":{}}]}'
+
+    def _compact_tool_for_prompt(self, tool: dict[str, object]) -> dict[str, object]:
+        name = self._tool_name(tool)
+        compact: dict[str, object] = {"type": self._tool_kind(tool), "name": name or ""}
+        description = tool.get("description")
+        parameters = tool.get("parameters", tool.get("input_schema"))
+        function = tool.get("function")
+        if isinstance(function, dict):
+            description = function.get("description", description)
+            parameters = function.get("parameters", parameters)
+        if isinstance(description, str) and description:
+            compact["description"] = self._shorten_text(description, read_int("DFLASH_GATEWAY_TOOL_DESCRIPTION_CHARS", 180))
+        if isinstance(parameters, dict):
+            compact["parameters"] = self._compact_json_schema(parameters)
+        return compact
+
+    def _tools_json_for_prompt(self, compact_tools: list[dict[str, object]]) -> str:
+        max_chars = read_int("DFLASH_GATEWAY_TOOL_PROMPT_CHARS", 12000)
+        tools_json = json.dumps(compact_tools, ensure_ascii=False, separators=(",", ":"))
+        if len(tools_json) <= max_chars:
+            return tools_json
+
+        without_descriptions = [{key: value for key, value in tool.items() if key != "description"} for tool in compact_tools]
+        tools_json = json.dumps(without_descriptions, ensure_ascii=False, separators=(",", ":"))
+        if len(tools_json) <= max_chars:
+            return tools_json
+
+        slim_tools = [self._slim_tool_for_prompt(tool) for tool in without_descriptions]
+        kept: list[dict[str, object]] = []
+        for tool in slim_tools:
+            candidate = [*kept, tool]
+            candidate_json = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+            if len(candidate_json) > max_chars:
+                break
+            kept = candidate
+        return json.dumps(kept, ensure_ascii=False, separators=(",", ":"))
+
+    def _slim_tool_for_prompt(self, tool: dict[str, object]) -> dict[str, object]:
+        slim: dict[str, object] = {"type": tool.get("type", "function"), "name": tool.get("name", "")}
+        parameters = tool.get("parameters")
+        if isinstance(parameters, dict):
+            required = parameters.get("required")
+            properties = parameters.get("properties")
+            slim_parameters: dict[str, object] = {"type": parameters.get("type", "object")}
+            if isinstance(required, list):
+                slim_parameters["required"] = [item for item in required if isinstance(item, str)]
+            if isinstance(properties, dict):
+                slim_parameters["properties"] = {
+                    key: self._slim_property_schema(value)
+                    for key, value in properties.items()
+                    if isinstance(key, str) and isinstance(value, dict)
+                }
+            slim["parameters"] = slim_parameters
+        return slim
+
+    def _slim_property_schema(self, value: dict[str, object]) -> dict[str, object]:
+        slim: dict[str, object] = {}
+        prop_type = value.get("type")
+        if isinstance(prop_type, str):
+            slim["type"] = prop_type
+        enum = value.get("enum")
+        if isinstance(enum, list) and len(enum) <= 20:
+            slim["enum"] = enum
+        return slim
+
+    def _compact_json_schema(self, schema: dict[str, object], depth: int = 0) -> dict[str, object]:
+        compact: dict[str, object] = {}
+        for key in ("type", "required", "enum", "const"):
+            value = schema.get(key)
+            if value is not None:
+                compact[key] = value
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            compact_properties: dict[str, object] = {}
+            for prop_name, prop_schema in properties.items():
+                if not isinstance(prop_name, str) or not isinstance(prop_schema, dict):
+                    continue
+                compact_properties[prop_name] = self._compact_json_schema(prop_schema, depth + 1)
+            compact["properties"] = compact_properties
+        items = schema.get("items")
+        if isinstance(items, dict) and depth < 3:
+            compact["items"] = self._compact_json_schema(items, depth + 1)
+        additional = schema.get("additionalProperties")
+        if isinstance(additional, bool):
+            compact["additionalProperties"] = additional
+        elif isinstance(additional, dict) and depth < 2:
+            compact["additionalProperties"] = self._compact_json_schema(additional, depth + 1)
+        return compact
+
+    def _shorten_text(self, text: str, max_chars: int) -> str:
+        if max_chars <= 0 or len(text) <= max_chars:
+            return text
+        if max_chars <= 3:
+            return text[:max_chars]
+        return text[: max_chars - 3].rstrip() + "..."
+
+    def _response_output_items_from_chat(
+        self,
+        chat_response: dict[str, object],
+        text: str,
+        tools: list[dict[str, object]],
+    ) -> tuple[list[dict[str, object]] | None, str, str]:
+        chat_tool_items = self._chat_completion_tool_call_items(chat_response, tools)
+        if chat_tool_items:
+            return chat_tool_items, "", "chat_tool_calls"
+        text_tool_items = self._parse_tool_call_items_from_text(text, tools)
+        if text_tool_items:
+            return text_tool_items, "", "text_tool_json"
+        return None, text, "message"
+
+    def _chat_completion_tool_call_items(
+        self,
+        chat_response: dict[str, object],
+        tools: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        choices = chat_response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return []
+        first = choices[0]
+        if not isinstance(first, dict):
+            return []
+        message = first.get("message")
+        if not isinstance(message, dict):
+            return []
+        raw_tool_calls = message.get("tool_calls")
+        if not isinstance(raw_tool_calls, list):
+            return []
+        items: list[dict[str, object]] = []
+        for raw_call in raw_tool_calls:
+            item = self._tool_call_item_from_raw(raw_call, tools)
+            if item is not None:
+                items.append(item)
+        return items
+
+    def _parse_tool_call_items_from_text(self, text: str, tools: list[dict[str, object]]) -> list[dict[str, object]]:
+        if not tools or not text.strip():
+            return []
+        for candidate in self._json_candidates_from_text(text):
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            raw_calls = self._raw_tool_calls_from_json(parsed)
+            items = [item for raw_call in raw_calls if (item := self._tool_call_item_from_raw(raw_call, tools)) is not None]
+            if items:
+                return items
+        return []
+
+    def _json_candidates_from_text(self, text: str) -> list[str]:
+        stripped = text.strip()
+        candidates: list[str] = []
+        if stripped:
+            candidates.append(self._strip_markdown_fence(stripped))
+        candidates.extend(match.group(1).strip() for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE))
+        candidates.extend(match.group(1).strip() for match in re.finditer(r"<tool_calls?>(.*?)</tool_calls?>", text, flags=re.DOTALL | re.IGNORECASE))
+        candidates.extend(self._balanced_json_substrings(text))
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            candidate = candidate.strip()
+            if not candidate or candidate in seen:
+                continue
+            seen.add(candidate)
+            deduped.append(candidate)
+        return deduped
+
+    def _strip_markdown_fence(self, text: str) -> str:
+        match = re.fullmatch(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+        return match.group(1).strip() if match else text
+
+    def _balanced_json_substrings(self, text: str) -> list[str]:
+        substrings: list[str] = []
+        for opening, closing in (("{", "}"), ("[", "]")):
+            start = text.find(opening)
+            while start != -1:
+                depth = 0
+                in_string = False
+                escaped = False
+                for index in range(start, len(text)):
+                    char = text[index]
+                    if in_string:
+                        if escaped:
+                            escaped = False
+                        elif char == "\\":
+                            escaped = True
+                        elif char == '"':
+                            in_string = False
+                        continue
+                    if char == '"':
+                        in_string = True
+                    elif char == opening:
+                        depth += 1
+                    elif char == closing:
+                        depth -= 1
+                        if depth == 0:
+                            substrings.append(text[start : index + 1])
+                            break
+                start = text.find(opening, start + 1)
+        return substrings
+
+    def _raw_tool_calls_from_json(self, value: object) -> list[object]:
+        if isinstance(value, list):
+            return value
+        if not isinstance(value, dict):
+            return []
+        for key in ("tool_calls", "tools"):
+            raw = value.get(key)
+            if isinstance(raw, list):
+                return raw
+        raw = value.get("tool_call")
+        if raw is not None:
+            return [raw]
+        if self._raw_tool_call_name(value):
+            return [value]
+        return []
+
+    def _tool_call_item_from_raw(self, raw_call: object, tools: list[dict[str, object]]) -> dict[str, object] | None:
+        if not isinstance(raw_call, dict):
+            return None
+        name = self._raw_tool_call_name(raw_call)
+        if not name:
+            return None
+        tool = self._tool_by_name(tools, name)
+        if tool is None:
+            return None
+        call_id = raw_call.get("call_id", raw_call.get("id"))
+        if not isinstance(call_id, str) or not call_id:
+            call_id = f"call_{uuid.uuid4().hex[:24]}"
+        function = raw_call.get("function")
+        if self._tool_kind(tool) == "custom":
+            raw_input = raw_call.get("input", raw_call.get("arguments", raw_call.get("args", "")))
+            if isinstance(function, dict):
+                raw_input = function.get("arguments", raw_input)
+            return {
+                "type": "custom_tool_call",
+                "id": f"ctc_{uuid.uuid4().hex}",
+                "call_id": call_id,
+                "name": name,
+                "input": self._tool_input_to_string(raw_input),
+            }
+        raw_arguments = raw_call.get("arguments", raw_call.get("args", raw_call.get("input", {})))
+        if isinstance(function, dict):
+            raw_arguments = function.get("arguments", raw_arguments)
+        return {
+            "type": "function_call",
+            "id": f"fc_{uuid.uuid4().hex}",
+            "call_id": call_id,
+            "name": name,
+            "arguments": self._tool_arguments_to_json_string(raw_arguments),
+            "status": "completed",
+        }
+
+    def _raw_tool_call_name(self, raw_call: dict[str, object]) -> str | None:
+        name = raw_call.get("name", raw_call.get("tool"))
+        if isinstance(name, str) and name:
+            return name
+        function = raw_call.get("function")
+        if isinstance(function, dict):
+            function_name = function.get("name")
+            if isinstance(function_name, str) and function_name:
+                return function_name
+        return None
+
+    def _tool_by_name(self, tools: list[dict[str, object]], name: str) -> dict[str, object] | None:
+        for tool in tools:
+            if self._tool_name(tool) == name:
+                return tool
+        return None
+
+    def _tool_arguments_to_json_string(self, value: object) -> str:
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = {"input": value}
+            return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        if isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        if value is None:
+            return "{}"
+        return json.dumps({"input": value}, ensure_ascii=False, separators=(",", ":"))
+
+    def _tool_input_to_string(self, value: object) -> str:
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def _responses_json_proxy(self, request_id: str, chat_payload: dict[str, object], tools: list[dict[str, object]] | None = None) -> int:
         body = json.dumps(chat_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -1417,11 +1835,22 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return response.status
             chat_response = json.loads(raw_body)
+            if not isinstance(chat_response, dict):
+                raise GatewayError(502, "Backend chat completion returned invalid JSON")
             text = self._chat_completion_text(chat_response)
+            output_items, output_text, output_source = self._response_output_items_from_chat(chat_response, text, tools or [])
             payload = self._make_responses_payload(
                 model=str(chat_payload.get("model", "")),
-                text=text,
-                chat_response=chat_response if isinstance(chat_response, dict) else {},
+                text=output_text,
+                chat_response=chat_response,
+                output_items=output_items,
+            )
+            self.logger.write(
+                "SUCCESS",
+                "responses_output_mapped",
+                request_id=request_id,
+                output_source=output_source,
+                output_items=len(output_items) if output_items else 1,
             )
             self._send_json(200, payload, request_id=request_id)
             return 200
@@ -1564,6 +1993,163 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(Exception):
                 conn.close()
 
+    def _responses_tool_aware_stream_proxy(
+        self,
+        request_id: str,
+        chat_payload: dict[str, object],
+        tools: list[dict[str, object]],
+    ) -> int:
+        body = json.dumps(chat_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+            "X-Request-ID": request_id,
+        }
+        conn = http.client.HTTPConnection(
+            self.config.backend_host,
+            self.config.backend_port,
+            timeout=self.config.request_timeout_s,
+        )
+        try:
+            conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
+            response = conn.getresponse()
+            raw_body = response.read()
+            if not 200 <= response.status < 300:
+                self._send_json(
+                    response.status,
+                    {"error": "Backend tool-aware chat completion failed", "backend_status": response.status, "body": raw_body.decode("utf-8", "replace")},
+                    request_id=request_id,
+                )
+                return response.status
+            chat_response = json.loads(raw_body)
+            if not isinstance(chat_response, dict):
+                raise GatewayError(502, "Backend chat completion returned invalid JSON")
+            text = self._chat_completion_text(chat_response)
+            output_items, output_text, output_source = self._response_output_items_from_chat(chat_response, text, tools)
+            final_response = self._make_responses_payload(
+                model=str(chat_payload.get("model", "")),
+                text=output_text,
+                chat_response=chat_response,
+                output_items=output_items,
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Request-ID", request_id)
+            self.end_headers()
+            self._emit_responses_payload_as_sse(final_response)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.close_connection = True
+            self.logger.write(
+                "SUCCESS",
+                "responses_stream_output_mapped",
+                request_id=request_id,
+                output_source=output_source,
+                output_items=len(output_items) if output_items else 1,
+            )
+            return 200
+        except (OSError, http.client.HTTPException, socket.timeout) as exc:
+            self.logger.write("ERROR", "responses_tool_stream_proxy_failed", request_id=request_id, error=repr(exc))
+            self.close_connection = True
+            return 502
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _emit_responses_payload_as_sse(self, payload: dict[str, object]) -> None:
+        in_progress = {**payload, "status": "in_progress", "output": []}
+        self._write_sse("response.created", {"type": "response.created", "response": in_progress})
+        self._write_sse("response.in_progress", {"type": "response.in_progress", "response": in_progress})
+        output = payload.get("output")
+        if not isinstance(output, list):
+            output = []
+        for output_index, item in enumerate(output):
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id", f"item_{uuid.uuid4().hex}"))
+            added_item = dict(item)
+            if added_item.get("status") == "completed":
+                added_item["status"] = "in_progress"
+            self._write_sse("response.output_item.added", {"type": "response.output_item.added", "output_index": output_index, "item": added_item})
+            if item.get("type") == "message":
+                content = item.get("content")
+                if isinstance(content, list):
+                    for content_index, part in enumerate(content):
+                        if not isinstance(part, dict) or part.get("type") != "output_text":
+                            continue
+                        text = part.get("text", "")
+                        if not isinstance(text, str):
+                            text = ""
+                        empty_part = {"type": "output_text", "text": "", "annotations": part.get("annotations", [])}
+                        self._write_sse(
+                            "response.content_part.added",
+                            {
+                                "type": "response.content_part.added",
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": content_index,
+                                "part": empty_part,
+                            },
+                        )
+                        if text:
+                            self._write_sse(
+                                "response.output_text.delta",
+                                {
+                                    "type": "response.output_text.delta",
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "content_index": content_index,
+                                    "delta": text,
+                                },
+                            )
+                        self._write_sse(
+                            "response.output_text.done",
+                            {
+                                "type": "response.output_text.done",
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": content_index,
+                                "text": text,
+                            },
+                        )
+                        self._write_sse(
+                            "response.content_part.done",
+                            {
+                                "type": "response.content_part.done",
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": content_index,
+                                "part": part,
+                            },
+                        )
+            elif item.get("type") == "function_call":
+                arguments = item.get("arguments", "")
+                if not isinstance(arguments, str):
+                    arguments = self._tool_arguments_to_json_string(arguments)
+                self._write_sse(
+                    "response.function_call_arguments.delta",
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "delta": arguments,
+                    },
+                )
+                self._write_sse(
+                    "response.function_call_arguments.done",
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "arguments": arguments,
+                    },
+                )
+            self._write_sse("response.output_item.done", {"type": "response.output_item.done", "output_index": output_index, "item": item})
+        self._write_sse("response.completed", {"type": "response.completed", "response": payload})
+
     def _chat_completion_text(self, chat_response: object) -> str:
         if not isinstance(chat_response, dict):
             return ""
@@ -1606,19 +2192,15 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         response_id: str | None = None,
         item_id: str | None = None,
         created_at: int | None = None,
+        output_items: list[dict[str, object]] | None = None,
     ) -> dict[str, object]:
         response_id = response_id or f"resp_{uuid.uuid4().hex}"
         item_id = item_id or f"msg_{uuid.uuid4().hex}"
         usage = (chat_response or {}).get("usage", {}) if chat_response else {}
         if not isinstance(usage, dict):
             usage = {}
-        return {
-            "id": response_id,
-            "object": "response",
-            "created_at": created_at or int(time.time()),
-            "status": "completed",
-            "model": model,
-            "output": [
+        if output_items is None:
+            output_items = [
                 {
                     "id": item_id,
                     "type": "message",
@@ -1626,7 +2208,14 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": text, "annotations": []}],
                 }
-            ],
+            ]
+        return {
+            "id": response_id,
+            "object": "response",
+            "created_at": created_at or int(time.time()),
+            "status": "completed",
+            "model": model,
+            "output": output_items,
             "output_text": text,
             "usage": {
                 "input_tokens": usage.get("prompt_tokens", 0),
